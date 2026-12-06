@@ -8,6 +8,11 @@ from test_native_moss_spectrum import (
 )
 
 
+# The history keeps an fp32 feature in bf16, so a head rebuilt from it matches the
+# actual forward to bf16 rounding; feature_wrapper's shift is 0.25.
+BF16_HISTORY_ATOL = 5e-3
+
+
 def feature_wrapper(executor, *args, **kwargs):
     """Same lifecycle as DAVE: bind a live block, modify features, then unhook."""
     dit = getattr(executor.class_obj, "diffusion_model", executor.class_obj)
@@ -44,7 +49,7 @@ class ModelPatchOptimizationsTest(unittest.TestCase):
             rebuilt = model_patch_moss.head(model.model.diffusion_model,
                                            model.model.model_sampling.timestep(t).float(), feature, x)
             rebuilt = model.model.model_sampling.calculate_denoised(t, rebuilt.float(), x)
-            torch.testing.assert_close(output, rebuilt, rtol=0, atol=0)
+            torch.testing.assert_close(output, rebuilt, rtol=0, atol=BF16_HISTORY_ATOL)
             model.model.fail = True
             with self.assertRaisesRegex(RuntimeError, "injected"):
                 run_step(model, 0.9)
@@ -77,7 +82,7 @@ class ModelPatchOptimizationsTest(unittest.TestCase):
                         model.model.model_sampling.timestep(t).float(), feature, x,
                     )
                     rebuilt = model.model.model_sampling.calculate_denoised(t, rebuilt.float(), x)
-                    torch.testing.assert_close(output, rebuilt, rtol=0, atol=0)
+                    torch.testing.assert_close(output, rebuilt, rtol=0, atol=BF16_HISTORY_ATOL)
                     with patch.object(block, "forward", side_effect=RuntimeError("injected block failure")):
                         with self.assertRaisesRegex(RuntimeError, "injected block failure"):
                             run_step(model, 0.9)

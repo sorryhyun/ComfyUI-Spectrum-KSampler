@@ -193,6 +193,53 @@ class MossForecastReuseTest(unittest.TestCase):
         self.assertEqual(forecast.t, [0.0, 1.0, 2.0])
         torch.testing.assert_close(forecast.predict(3), torch.full((1, 2, 4), 3.0), rtol=0, atol=0)
 
+    def test_history_is_released_when_a_sampler_call_ends_its_schedule(self):
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
+        model = moss.apply_moss_spectrum_patch(
+            ToyPatcher(), steps=8, warmup_steps=3, tail_actual_steps=2,
+            cheby_degree=1, history_size=8, window_size=10, flex_window=0,
+            compile=False,
+        )
+        state = model.model.diffusion_model.final_norm_video
+        wrappers = get_all_wrappers(WrappersMP.OUTER_SAMPLE, model.model_options, is_model_options=True)
+
+        def sample(sigmas, fail=False):
+            def original(noise, latent_image, sampler, actual_sigmas, **kwargs):
+                for sigma in actual_sigmas[:-1]:
+                    run_step(model, float(sigma))
+                if fail:
+                    raise RuntimeError("interrupted")
+            return WrapperExecutor.new_executor(original, wrappers).execute(
+                None, None, None, torch.tensor(sigmas))
+
+        with torch.inference_mode():
+            sample((1.0, 0.9, 0.8, 0.7))  # leftover noise: the next sampler continues
+            self.assertEqual(set(state._spectrum_state.forecasters), {0, 1})
+            sample((0.7, 0.6, 0.0))
+            self.assertFalse(state._spectrum_state.forecasters)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                sample((1.0, 0.9, 0.8), fail=True)
+            self.assertFalse(state._spectrum_state.forecasters)
+
+    def test_fp32_feature_is_kept_in_bf16_and_forecast_in_the_model_dtype(self):
+        forecast = feature_forecast._Forecaster(m=1, lam=0.1, w=0.0, total_steps=8, k=8)
+        with torch.random.fork_rng():
+            torch.manual_seed(31)
+            base, slope = torch.randn(1, 2, 4), torch.randn(1, 2, 4)
+        for step in range(3):
+            forecast.update(step, base + step * slope)
+        self.assertTrue(all(h.dtype == torch.bfloat16 for h in forecast.h))
+        out = forecast.predict(3)
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(out, base + 3 * slope, rtol=0, atol=3e-2)
+
+        half = feature_forecast._Forecaster(m=1, lam=0.1, w=0.0, total_steps=8, k=8)
+        for step in range(3):
+            half.update(step, (base + step * slope).half())
+        self.assertTrue(all(h.dtype == torch.float16 for h in half.h))
+        self.assertEqual(half.predict(3).dtype, torch.float16)
+
     def test_disabled_custom_patch_is_identity_without_compile(self):
         model = ToyPatcher()
         with patch.object(moss, "_cpp_compiler_available", side_effect=AssertionError("compile probe")):

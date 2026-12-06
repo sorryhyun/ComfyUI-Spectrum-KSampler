@@ -17,8 +17,7 @@ Step scheduling, branch keys, one_sampler_only and cache vetoes are the DiT
 patch's (``spectrum.py``). The forecaster is the linear form of
 ``SpectrumPredictor`` from anima_lora's ``library/moss/spectrum.py``: the fit
 yields one weight per stored observation and the prediction is their weighted
-sum, accumulated in fp32, instead of casting the whole history to fp32 on every
-fit (+3 GiB of peak at 1024² with CFG there).
+sum, accumulated in fp32.
 
 ``compile`` folds the per-block ``torch.compile`` of ``diffusion_model.layers``
 into the sampler (anima_lora ``library/moss/loader.py::compile_blocks``,
@@ -39,6 +38,7 @@ from .spectrum import (
     _normalize_cond_or_uncond,
     _resolve_live_components,
     _spectrum_batch_keys,
+    release_history_after_sampling,
 )
 
 from .feature_forecast import TokenSpectrumState, _update_forecasters
@@ -324,6 +324,7 @@ def apply_moss_spectrum_patch(
         return result
 
     m.set_model_unet_function_wrapper(moss_spectrum_wrapper)
+    release_history_after_sampling(model_options, state)
     return m
 
 

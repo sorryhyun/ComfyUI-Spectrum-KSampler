@@ -3,7 +3,7 @@ import logging
 
 import torch
 
-from .spectrum import SpectrumState
+from .spectrum import SpectrumState, history_feature
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +15,8 @@ class _Forecaster:
     def __init__(self, m: int, lam: float, w: float, total_steps: int, k: int):
         self.m, self.lam, self.w, self.total, self.k = m, lam, w, total_steps, k
         self.t: list[float] = []
-        self.h: list[torch.Tensor] = []
+        self.h: list[torch.Tensor] = []  # history_feature(): bf16 for an fp32 model
+        self.dtype: torch.dtype | None = None  # the model's, restored by predict
 
     @property
     def shape(self):
@@ -25,11 +26,13 @@ class _Forecaster:
         # Heun and other multi-evaluation solvers revisit a sigma. Keep the
         # latest corrected feature, not duplicate timestamps whose Taylor
         # denominator would collapse to the epsilon guard.
+        self.dtype = h.dtype
+        h = history_feature(h.detach())
         if self.t and self.t[-1] == float(t):
-            self.h[-1] = h.detach()
+            self.h[-1] = h
             return
         self.t.append(float(t))
-        self.h.append(h.detach())
+        self.h.append(h)
         if len(self.t) > self.k:
             del self.t[0], self.h[0]
 
@@ -60,7 +63,7 @@ class _Forecaster:
         out = torch.zeros(self.h[0].shape, dtype=torch.float32, device=self.h[0].device)
         for ck, hk in zip(c, self.h):
             out.add_(hk, alpha=ck)
-        return out.to(self.h[0].dtype)
+        return out.to(self.dtype)
 
 
 class TokenSpectrumState(SpectrumState):

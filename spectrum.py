@@ -80,6 +80,15 @@ def _pad_latent_to_patch_multiple(t: torch.Tensor, patch: int = _PATCH_MULTIPLE)
     return F.pad(t, pad, mode="replicate"), (H, W)
 
 
+def history_feature(h: torch.Tensor) -> torch.Tensor:
+    """The feature as the forecasters keep it: bf16 when the model hands over
+    fp32 (an fp32 stream), which halves the history. The rounding is about 1e-3
+    of the feature against a forecast error of several 1e-2."""
+    if h.dtype.is_floating_point and h.element_size() > 2:
+        return h.to(torch.bfloat16)
+    return h
+
+
 def _spectrum_fast_forward(
     dit, timestep: torch.Tensor, predicted_feature: torch.Tensor
 ) -> torch.Tensor:
@@ -89,9 +98,9 @@ def _spectrum_fast_forward(
     """
     if timestep.ndim == 1:
         timestep = timestep.unsqueeze(1)
-    # The forecaster works in its own dtype (bf16) and the Taylor blend can
-    # promote to fp32 via the captured feature, so the prediction dtype need
-    # not match the model. Pin it to final_layer's weight dtype before re-entry
+    # The forecast comes back in the history's dtype (bf16 on an fp32 model,
+    # see history_feature), so it need not match the model. Pin it to
+    # final_layer's weight dtype before re-entry
     # — otherwise fp16 models (e.g. `--fast fp16_accumulation`) raise
     # "mat1 and mat2 ... float != c10::Half". t_emb follows via the cast below.
     # Skip non-float params: W8A8-quantized models (e.g. ComfyUI-INT8-Fast)
@@ -329,7 +338,9 @@ def _update_forecasters_from_feature(
                     state.num_steps,
                     K=state.history_size,
                 )
-            state.forecasters[key].update(float(state.step_idx), feat_chunks[idx])
+            state.forecasters[key].update(
+                float(state.step_idx), history_feature(feat_chunks[idx])
+            )
 
     try:
         _create_or_update()
@@ -516,6 +527,39 @@ def _capture_pre_hook(module, args):
     state = getattr(module, "_spectrum_state", None)
     if state is not None:
         state.captured_feat = args[0].detach().clone()
+
+
+def release_history_after_sampling(model_options: dict, state: "SpectrumState") -> None:
+    """Free the forecast history when a sampler call ends.
+
+    A patch node's state lives in the wrapper closure on the cached MODEL, so
+    its history would stay on the GPU through VAE decode, until the next
+    sampling run resets it. A call that stops with leftover noise keeps it: a
+    later sampler continues the same schedule.
+    """
+    try:
+        from comfy.patcher_extension import WrappersMP, add_wrapper_with_key
+    except Exception:  # older ComfyUI without sampler wrappers
+        return
+
+    def release_wrapper(executor, noise, latent_image, sampler, sigmas, *args, **kwargs):
+        finished = True  # an interrupted call releases too
+        try:
+            out = executor(noise, latent_image, sampler, sigmas, *args, **kwargs)
+            finished = len(sigmas) == 0 or float(sigmas[-1]) <= 0.0
+            return out
+        finally:
+            if finished:
+                state.clear_forecasters()
+                state.captured_feat = None
+
+    add_wrapper_with_key(
+        WrappersMP.OUTER_SAMPLE,
+        "spectrum_release_history",
+        release_wrapper,
+        model_options,
+        is_model_options=True,
+    )
 
 
 def _ensure_capture_hook(dit) -> None:
@@ -1269,7 +1313,7 @@ def apply_dit_spectrum_patch(
                 )
 
             batched_feat = torch.cat(predictions, dim=0)
-            t_internal = live_model_sampling.timestep(timestep).to(batched_feat.dtype)
+            t_internal = live_model_sampling.timestep(timestep).float()
             noise_pred = _spectrum_fast_forward(live_dit, t_internal, batched_feat)
             result = live_model_sampling.calculate_denoised(
                 timestep, noise_pred.float(), input_x
@@ -1298,6 +1342,7 @@ def apply_dit_spectrum_patch(
         return result
 
     m.set_model_unet_function_wrapper(spectrum_model_patch_wrapper)
+    release_history_after_sampling(model_options, state)
     return m
 
 
@@ -1697,7 +1742,7 @@ def spectrum_sample(
                 predictions.append(pred_feat)
 
             batched_feat = torch.cat(predictions, dim=0)
-            t_internal = model_sampling.timestep(timestep).to(batched_feat.dtype)
+            t_internal = model_sampling.timestep(timestep).float()
             noise_pred = _spectrum_fast_forward(dit, t_internal, batched_feat)
             return model_sampling.calculate_denoised(
                 timestep, noise_pred.float(), input_x
