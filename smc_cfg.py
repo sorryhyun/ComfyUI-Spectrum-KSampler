@@ -36,8 +36,7 @@ import torch
 
 # SMC-CFG combine is pure compute — the library module is already torch-only with
 # no anima/comfy deps, so it IS the shared core (no separate *_core split).
-# Resolved against the live tree or the ``_vendor/`` subset by the sys.path
-# bootstrap in ``__init__.py``. ``combine`` operates in velocity space; the
+# Imported from the bundled ``_vendor/`` copy. ``combine`` operates in velocity space; the
 # ``_make_smc_cfg_function`` seam below converts denoised↔v-space around it.
 from ._vendor.library.inference.corrections.smc_cfg import SMCCFGState
 

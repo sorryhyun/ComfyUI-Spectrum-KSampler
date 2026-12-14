@@ -4,8 +4,8 @@ The pure SEA math — the σ-dependent Wiener filter (``sea_filter`` / ``sea_gai
 ``radial_freq``), the relative-L1 distance (``l1rel``), the auto-δ solver
 (``count_refreshes`` / ``solve_delta_for_refresh_ratio``), and the window-schedule
 refresh fraction (``window_decision_fraction``) — is the single source of truth in
-the Anima repo's ``networks/spectrum_sea.py``, imported here (live repo first,
-``_vendor/`` fallback) and re-exported so ``spectrum.py`` keeps using them through
+the Anima repo's ``networks/spectrum_sea.py``, imported here from the bundled
+``_vendor/`` copy and re-exported so ``spectrum.py`` keeps using them through
 this module unchanged.
 
 This file keeps only the **seam**: persisting the calibrated δ to a ComfyUI-side

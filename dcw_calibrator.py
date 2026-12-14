@@ -3,8 +3,8 @@
 The calibrator class (``FusionHead`` + ``OnlineDCWCalibrator`` +
 ``from_safetensors``) is pure compute and lives in anima_lora — the single
 source of truth, with full ``dcw_v6_fei_replace`` / ``dcw_v6_fei_concat`` schema
-support. It is imported below (resolved against the live tree or the bundled
-``_vendor/`` subset by the sys.path bootstrap in ``__init__.py``). This module
+support. It is imported below from the bundled ``_vendor/`` copy, which does not
+carry it (see the note at the import). This module
 keeps only the **node seam**: the artifact auto-download + the Anima-DiT-specific
 ``setup_dcw_calibrator`` (recovers the trainer's (B, L, 1024) c_pool via
 ``dit.preprocess_text_embeds``).

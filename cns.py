@@ -56,9 +56,8 @@ CNS_SAMPLER_NAME = "er_sde_cns"
 
 
 # ---------------------------------------------------------------------------
-# Recolorer — numerics imported from the shared anima_lora core (resolved against
-# the live tree or the ``_vendor/`` subset by the sys.path bootstrap in
-# __init__.py). Only the γ-artifact path is node-specific, so this subclass adds
+# Recolorer — numerics imported from the shared anima_lora core (the bundled
+# ``_vendor/`` copy). Only the γ-artifact path is node-specific, so this subclass adds
 # just ``from_path``.
 # ---------------------------------------------------------------------------
 

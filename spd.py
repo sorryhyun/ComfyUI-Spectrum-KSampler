@@ -45,8 +45,8 @@ import torch
 
 # DCT helpers + SPD spectral primitives are pure compute — import them from the
 # shared anima_lora core so the spectral-expansion geometry matches the CLI SPD
-# sampler bit-for-bit (and gains its (n×n) matrix cache). Resolved against the
-# live tree or the ``_vendor/`` subset by the sys.path bootstrap in __init__.py.
+# sampler bit-for-bit (and gains its (n×n) matrix cache). Imported from the
+# bundled ``_vendor/`` copy.
 from ._vendor.networks.spd_core import dct_lowpass_init, spectral_expand
 
 logger = logging.getLogger(__name__)

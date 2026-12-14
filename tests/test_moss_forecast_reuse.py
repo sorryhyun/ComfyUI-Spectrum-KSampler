@@ -23,7 +23,6 @@ except ImportError as exc:
     raise unittest.SkipTest(f"MOSS forecast CPU tests require ComfyUI and torch: {exc}")
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "_vendor"))
 PACKAGE = "_spectrum_custom_moss_tests"
 package = types.ModuleType(PACKAGE)
 package.__path__ = [str(ROOT)]

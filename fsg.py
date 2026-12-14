@@ -40,9 +40,8 @@ import comfy.patcher_extension
 import comfy.samplers
 
 # Shared pure-compute core: the FSG config gate + fixed-point loop and the CFG++
-# guidance weight. Resolved against the live anima_lora tree (dev install) or the
-# bundled ``_vendor/`` subset (standalone) by the sys.path bootstrap in
-# ``__init__.py``. The math is the single source of truth — only the velocity
+# guidance weight. Imported from the bundled ``_vendor/`` copy of anima_lora's
+# core. The math is the single source of truth — only the velocity
 # *source* (calc_cond_batch, below) is node-specific.
 from ._vendor.library.inference.corrections.fsg_core import (
     FSGCalibrator as _FSGCalibratorCore,

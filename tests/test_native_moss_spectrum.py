@@ -26,7 +26,6 @@ except ImportError as exc:
     raise unittest.SkipTest(f"Native MOSS CPU tests require a current ComfyUI: {exc}")
 
 torch.set_num_threads(1)
-sys.path.insert(0, str(ROOT / "_vendor"))
 PACKAGE = "_spectrum_native_cpu_tests"
 package = types.ModuleType(PACKAGE)
 package.__path__ = [str(ROOT)]
