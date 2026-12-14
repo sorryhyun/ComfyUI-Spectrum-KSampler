@@ -22,7 +22,7 @@ try:
 except Exception:  # older ComfyUI without the execution-context contextvar
     get_executing_context = None
 
-from networks.spectrum_forecast import SpectrumPredictor
+from ._vendor.networks.spectrum_forecast import SpectrumPredictor
 from .spectrum_sea import l1rel, sea_filter
 from .dcw import install_dcw
 from .dcw_calibrator import setup_dcw_calibrator

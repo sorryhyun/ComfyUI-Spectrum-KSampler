@@ -41,7 +41,7 @@ import folder_paths
 # back to the scalar ``dcw_lambda`` × schedule path). Manual DCW is fully
 # self-contained (see ``dcw.py``) and unaffected.
 try:
-    from library.inference.corrections.dcw_calibrator import OnlineDCWCalibrator
+    from ._vendor.library.inference.corrections.dcw_calibrator import OnlineDCWCalibrator
 except ImportError:
     OnlineDCWCalibrator = None
 

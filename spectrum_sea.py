@@ -30,7 +30,7 @@ from typing import Optional
 # Pure SEA core — single source of truth with the training repo. Re-exported so
 # ``spectrum.py`` (and any other node module) can keep importing these from
 # ``.spectrum_sea`` directly.
-from networks.spectrum_sea import (  # noqa: F401
+from ._vendor.networks.spectrum_sea import (  # noqa: F401
     accumulate_distances,
     count_refreshes,
     l1rel,

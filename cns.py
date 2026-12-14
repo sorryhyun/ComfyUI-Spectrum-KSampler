@@ -62,10 +62,10 @@ CNS_SAMPLER_NAME = "er_sde_cns"
 # just ``from_path``.
 # ---------------------------------------------------------------------------
 
-from library.inference.corrections.cns_core import (
+from ._vendor.library.inference.corrections.cns_core import (
     CNSRecolorer as _CNSRecolorerCore,
 )
-from library.inference.corrections.cns_core import radial_bins  # noqa: F401
+from ._vendor.library.inference.corrections.cns_core import radial_bins  # noqa: F401
 
 
 class CNSRecolorer(_CNSRecolorerCore):

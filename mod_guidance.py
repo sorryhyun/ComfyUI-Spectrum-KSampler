@@ -21,7 +21,7 @@ import torch
 import comfy.patcher_extension
 import folder_paths
 
-from library.inference.corrections.mod_guidance_core import (
+from ._vendor.library.inference.corrections.mod_guidance_core import (
     build_block_schedule,
     project_pooled,
 )

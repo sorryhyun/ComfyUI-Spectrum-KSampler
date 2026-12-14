@@ -39,7 +39,7 @@ import torch
 # Resolved against the live tree or the ``_vendor/`` subset by the sys.path
 # bootstrap in ``__init__.py``. ``combine`` operates in velocity space; the
 # ``_make_smc_cfg_function`` seam below converts denoised↔v-space around it.
-from library.inference.corrections.smc_cfg import SMCCFGState
+from ._vendor.library.inference.corrections.smc_cfg import SMCCFGState
 
 
 def _make_smc_cfg_function(state: SMCCFGState):

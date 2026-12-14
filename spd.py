@@ -47,7 +47,7 @@ import torch
 # shared anima_lora core so the spectral-expansion geometry matches the CLI SPD
 # sampler bit-for-bit (and gains its (n×n) matrix cache). Resolved against the
 # live tree or the ``_vendor/`` subset by the sys.path bootstrap in __init__.py.
-from networks.spd_core import dct_lowpass_init, spectral_expand
+from ._vendor.networks.spd_core import dct_lowpass_init, spectral_expand
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +180,7 @@ def make_speed_sampler(state, stages, transition_sigmas, seed: int):
                 )
                 x = from5(x5).to(x.dtype)
                 if old > 0.0 and sigma_new != old:  # re-space remaining σ (Sec 4.3)
-                    sigmas[i + 1:] = sigma_new * (sigmas[i + 1:] / old)
+                    sigmas[i + 1 :] = sigma_new * (sigmas[i + 1 :] / old)
                 sigmas[i] = sigma_new  # query the model at the aligned σ̃
                 cur_scale = scale_hi
                 stage_idx += 1
@@ -202,8 +202,13 @@ def make_speed_sampler(state, stages, transition_sigmas, seed: int):
             d = to_d(x, sigma_hat, denoised)
             if callback is not None:
                 callback(
-                    {"x": x, "i": i, "sigma": sigmas[i], "sigma_hat": sigma_hat,
-                     "denoised": denoised}
+                    {
+                        "x": x,
+                        "i": i,
+                        "sigma": sigmas[i],
+                        "sigma_hat": sigma_hat,
+                        "denoised": denoised,
+                    }
                 )
             dt = sigmas[i + 1] - sigma_hat
             x = x + d * dt

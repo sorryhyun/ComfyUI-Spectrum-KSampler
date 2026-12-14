@@ -44,10 +44,10 @@ import comfy.samplers
 # bundled ``_vendor/`` subset (standalone) by the sys.path bootstrap in
 # ``__init__.py``. The math is the single source of truth — only the velocity
 # *source* (calc_cond_batch, below) is node-specific.
-from library.inference.corrections.fsg_core import (
+from ._vendor.library.inference.corrections.fsg_core import (
     FSGCalibrator as _FSGCalibratorCore,
 )
-from library.inference.corrections.fsg_core import cfgpp_guidance_weight
+from ._vendor.library.inference.corrections.fsg_core import cfgpp_guidance_weight
 
 logger = logging.getLogger(__name__)
 
