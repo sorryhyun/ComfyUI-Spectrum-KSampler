@@ -23,6 +23,7 @@ except Exception:  # older ComfyUI without the execution-context contextvar
     get_executing_context = None
 
 from ._vendor.networks.spectrum_forecast import SpectrumPredictor
+from ._vendor.networks.spd_core import replace_low_band
 from .spectrum_sea import l1rel, sea_filter
 from .dcw import install_dcw
 from .dcw_calibrator import setup_dcw_calibrator
@@ -372,6 +373,7 @@ class SpectrumState:
         delta: Optional[float] = None,
         fsg_steps: Optional[frozenset] = None,
         compat_policy: str = DEFAULT_COMPAT_POLICY,
+        low_hold: float = 0.5,
     ):
         self.window_size = window_size
         self.flex_window = flex_window
@@ -421,6 +423,11 @@ class SpectrumState:
         # Forecasters keyed by conditioning branch. Legacy paths can still use
         # cond_or_uncond ints, but modern ComfyUI supplies per-conditioning UUIDs.
         self.forecasters: Dict[Hashable, SpectrumPredictor] = {}
+        # On a cached step the low DCT block of each branch's x0 (this fraction
+        # of the coefficients along each side) is taken from that branch's last
+        # actual forward; the forecast supplies the rest. 0 = forecast only.
+        self.low_hold = low_hold
+        self.held_x0: Dict[Hashable, torch.Tensor] = {}
         self.captured_feat: Optional[torch.Tensor] = None
         self.patch_consumed = False
         self.input_shape: Optional[tuple] = None
@@ -455,7 +462,30 @@ class SpectrumState:
 
     def clear_forecasters(self) -> None:
         self.forecasters = {}
+        self.held_x0 = {}
         self.input_shape = None
+
+    def hold_x0(self, denoised: torch.Tensor, keys: Sequence[Hashable]) -> None:
+        """Keep each branch's x0 of an actual forward for the cached steps after it."""
+        if self.low_hold <= 0:
+            return
+        for key, chunk in zip(keys, denoised.chunk(len(keys), dim=0)):
+            self.held_x0[key] = chunk.detach().float().clone()
+
+    def apply_low_hold(
+        self, denoised: torch.Tensor, keys: Sequence[Hashable]
+    ) -> torch.Tensor:
+        """A cached step's x0 with each branch's low band from its held x0."""
+        if self.low_hold <= 0:
+            return denoised
+        chunks = list(denoised.chunk(len(keys), dim=0))
+        for j, key in enumerate(keys):
+            held = self.held_x0.get(key)
+            if held is not None and held.shape == chunks[j].shape:
+                chunks[j] = replace_low_band(
+                    chunks[j].float(), held, self.low_hold
+                ).to(denoised.dtype)
+        return torch.cat(chunks, dim=0)
 
     def record_context(self, input_x: torch.Tensor, keys: Sequence[Hashable]) -> None:
         del keys
@@ -1318,6 +1348,7 @@ def apply_dit_spectrum_patch(
             result = live_model_sampling.calculate_denoised(
                 timestep, noise_pred.float(), input_x
             )
+            result = state.apply_low_hold(result, keys)
             _mark_spectrum_patch_consumed(state)
             return result
 
@@ -1330,6 +1361,8 @@ def apply_dit_spectrum_patch(
         _update_forecasters_from_feature(
             state, feat, input_x, keys, valid_chunks, "DiT Spectrum Patch"
         )
+        if valid_chunks:
+            state.hold_x0(result, keys)
         if state.verbose and not valid_chunks:
             logger.warning(
                 "DiT Spectrum Patch: cond_or_uncond=%s does not divide batch=%d; "
@@ -1744,8 +1777,11 @@ def spectrum_sample(
             batched_feat = torch.cat(predictions, dim=0)
             t_internal = model_sampling.timestep(timestep).float()
             noise_pred = _spectrum_fast_forward(dit, t_internal, batched_feat)
-            return model_sampling.calculate_denoised(
-                timestep, noise_pred.float(), input_x
+            return state.apply_low_hold(
+                model_sampling.calculate_denoised(
+                    timestep, noise_pred.float(), input_x
+                ),
+                keys,
             )
 
         state.mode = "actual"
@@ -1780,6 +1816,8 @@ def spectrum_sample(
         _update_forecasters_from_feature(
             state, feat, input_x, keys, valid_chunks, "Spectrum"
         )
+        if valid_chunks:
+            state.hold_x0(result, keys)
         if state.verbose and not valid_chunks:
             logger.warning(
                 "Spectrum: cond_or_uncond=%s does not divide batch=%d; running "
