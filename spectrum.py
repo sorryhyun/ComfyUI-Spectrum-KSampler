@@ -24,6 +24,7 @@ except Exception:  # older ComfyUI without the execution-context contextvar
 
 from ._vendor.networks.spectrum_forecast import SpectrumPredictor
 from ._vendor.networks.spd_core import replace_low_band
+from .cns import injected_noise
 from .spectrum_sea import l1rel, sea_filter
 from .dcw import install_dcw
 from .dcw_calibrator import setup_dcw_calibrator
@@ -292,6 +293,15 @@ def _can_use_cached_prediction(
     return True
 
 
+def _injected_share(input_x: torch.Tensor, chunks: int) -> Optional[torch.Tensor]:
+    """The sampler's injected noise when it lines up with one conditioning chunk of
+    ``input_x`` (an area conditioning crops the latent, and gets None)."""
+    noise = injected_noise()
+    if noise is None or (input_x.shape[0] // chunks, *input_x.shape[1:]) != noise.shape:
+        return None
+    return noise
+
+
 def _update_forecasters_from_feature(
     state: SpectrumState,
     feat: Optional[torch.Tensor],
@@ -299,6 +309,7 @@ def _update_forecasters_from_feature(
     keys: Sequence[Hashable],
     valid_chunks: bool,
     label: str,
+    sigma: float,
 ) -> None:
     if not state.active or feat is None or not valid_chunks:
         return
@@ -327,6 +338,10 @@ def _update_forecasters_from_feature(
             )
         return
 
+    noise = _injected_share(input_x, batch_chunks)
+    if noise is not None:
+        noise = noise.float() / sigma
+
     def _create_or_update() -> None:
         for idx, key in enumerate(keys):
             if key not in state.forecasters:
@@ -340,7 +355,7 @@ def _update_forecasters_from_feature(
                     K=state.history_size,
                 )
             state.forecasters[key].update(
-                float(state.step_idx), history_feature(feat_chunks[idx])
+                float(state.step_idx), history_feature(feat_chunks[idx]), noise=noise
             )
 
     try:
@@ -486,6 +501,24 @@ class SpectrumState:
                     chunks[j].float(), held, self.low_hold
                 ).to(denoised.dtype)
         return torch.cat(chunks, dim=0)
+
+    def remove_injected_noise(
+        self,
+        denoised: torch.Tensor,
+        keys: Sequence[Hashable],
+        input_x: torch.Tensor,
+        sigma: float,
+    ) -> torch.Tensor:
+        """A cached step's x0 without the injected noise its forecast left there
+        (``er_sde_cns``; unchanged under a sampler that reports none)."""
+        noise = _injected_share(input_x, len(keys))
+        if noise is None:
+            return denoised
+        left = [
+            self.forecasters[key].noise_error(float(self.step_idx), sigma, noise)
+            for key in keys
+        ]
+        return (denoised.float() - torch.cat(left, dim=0)).to(denoised.dtype)
 
     def record_context(self, input_x: torch.Tensor, keys: Sequence[Hashable]) -> None:
         del keys
@@ -1348,6 +1381,7 @@ def apply_dit_spectrum_patch(
             result = live_model_sampling.calculate_denoised(
                 timestep, noise_pred.float(), input_x
             )
+            result = state.remove_injected_noise(result, keys, input_x, sigma_val)
             result = state.apply_low_hold(result, keys)
             _mark_spectrum_patch_consumed(state)
             return result
@@ -1359,7 +1393,7 @@ def apply_dit_spectrum_patch(
 
         feat = state.captured_feat
         _update_forecasters_from_feature(
-            state, feat, input_x, keys, valid_chunks, "DiT Spectrum Patch"
+            state, feat, input_x, keys, valid_chunks, "DiT Spectrum Patch", sigma_val
         )
         if valid_chunks:
             state.hold_x0(result, keys)
@@ -1777,12 +1811,11 @@ def spectrum_sample(
             batched_feat = torch.cat(predictions, dim=0)
             t_internal = model_sampling.timestep(timestep).float()
             noise_pred = _spectrum_fast_forward(dit, t_internal, batched_feat)
-            return state.apply_low_hold(
-                model_sampling.calculate_denoised(
-                    timestep, noise_pred.float(), input_x
-                ),
-                keys,
+            result = model_sampling.calculate_denoised(
+                timestep, noise_pred.float(), input_x
             )
+            result = state.remove_injected_noise(result, keys, input_x, sigma_val)
+            return state.apply_low_hold(result, keys)
 
         state.mode = "actual"
         state.captured_feat = None
@@ -1814,7 +1847,7 @@ def spectrum_sample(
 
         feat = state.captured_feat
         _update_forecasters_from_feature(
-            state, feat, input_x, keys, valid_chunks, "Spectrum"
+            state, feat, input_x, keys, valid_chunks, "Spectrum", sigma_val
         )
         if valid_chunks:
             state.hold_x0(result, keys)

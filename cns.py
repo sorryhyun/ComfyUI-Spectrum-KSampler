@@ -41,6 +41,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from contextvars import ContextVar
+from typing import Optional
 
 import numpy as np
 import torch
@@ -207,6 +209,17 @@ def _make_recolorer(strength: float = 1.0, family: str = "anima"):
 # ---------------------------------------------------------------------------
 
 
+_INJECTED_NOISE: ContextVar[Optional[torch.Tensor]] = ContextVar(
+    "spectrum_injected_noise", default=None
+)
+
+
+def injected_noise() -> Optional[torch.Tensor]:
+    """The injected noise the latent of the model call in progress holds; None outside
+    ``er_sde_cns`` and before its first injection."""
+    return _INJECTED_NOISE.get()
+
+
 @torch.no_grad()
 def sample_er_sde_cns(
     model,
@@ -222,12 +235,13 @@ def sample_er_sde_cns(
 ):
     """ER-SDE-Solver-3 (arXiv 2309.06169) with CNS-recolored per-step noise.
 
-    Verbatim copy of ``comfy.k_diffusion.sampling.sample_er_sde``; the only
-    change is the final stochastic-injection line, where the white draw is
-    recolored via :class:`CNSRecolorer` at σ = ``float(sigmas[i])`` (matching the
-    CLI ``ERSDESampler._sample_noise`` seam). With recoloring removed the math is
-    bit-identical to stock ``er_sde``.
+    Copy of ``comfy.k_diffusion.sampling.sample_er_sde`` with two changes: the white
+    draw is recolored via :class:`CNSRecolorer` at σ = ``float(sigmas[i])`` (matching
+    the CLI ``ERSDESampler._sample_noise`` seam), and the part of ``x`` that came from
+    injected noise is kept for Spectrum (``injected_noise``). With recoloring removed
+    the sampling math is stock ``er_sde``'s.
     """
+    import comfy.model_sampling
     from comfy.k_diffusion.sampling import (
         default_noise_sampler,
         offset_first_sigma_for_snr,
@@ -256,9 +270,17 @@ def sample_er_sde_cns(
 
     old_denoised = None
     old_denoised_d = None
+    # The part of x that came from injected noise; Spectrum takes it out of a cached
+    # step's x0 (flow matching only, where x0 = x - sigma * v).
+    track = isinstance(model_sampling, comfy.model_sampling.CONST)
+    injected = None
 
     for i in trange(len(sigmas) - 1, disable=disable):
-        denoised = model(x, sigmas[i] * s_in, **extra_args)
+        token = _INJECTED_NOISE.set(injected)
+        try:
+            denoised = model(x, sigmas[i] * s_in, **extra_args)
+        finally:
+            _INJECTED_NOISE.reset(token)
         if callback is not None:
             callback({'x': x, 'i': i, 'sigma': sigmas[i], 'sigma_hat': sigmas[i], 'denoised': denoised})
         stage_used = min(max_stage, i + 1)
@@ -297,7 +319,10 @@ def sample_er_sde_cns(
                 # matching anima_lora ERSDESampler._sample_noise). Variance-conserving.
                 white = noise_sampler(sigmas[i], sigmas[i + 1])
                 colored = recolorer.recolor(white, float(sigmas[i]))
-                x = x + alpha_t * colored * s_noise * (er_lambda_t ** 2 - er_lambda_s ** 2 * r ** 2).sqrt().nan_to_num(nan=0.0)
+                noise = alpha_t * colored * s_noise * (er_lambda_t ** 2 - er_lambda_s ** 2 * r ** 2).sqrt().nan_to_num(nan=0.0)
+                x = x + noise
+                if track:
+                    injected = noise if injected is None else noise + r_alpha * r * injected
 
         old_denoised = denoised
     return x
