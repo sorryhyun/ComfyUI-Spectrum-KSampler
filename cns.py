@@ -38,6 +38,8 @@ Notes:
 
 from __future__ import annotations
 
+import copy
+import functools
 import logging
 import os
 import threading
@@ -215,9 +217,84 @@ _INJECTED_NOISE: ContextVar[Optional[torch.Tensor]] = ContextVar(
 
 
 def injected_noise() -> Optional[torch.Tensor]:
-    """The injected noise the latent of the model call in progress holds; None outside
-    ``er_sde_cns`` and before its first injection."""
+    """The injected noise the latent of the model call in progress holds; None before the
+    first injection and under a sampler that reports none (``er_sde_cns`` does, and
+    ComfyUI's ``er_sde`` through :func:`record_er_sde_noise`)."""
     return _INJECTED_NOISE.get()
+
+
+def _recorded_er_sde(sample):
+    """ComfyUI's ``sample_er_sde`` with its noise draws watched: each draw updates
+    ``injected_noise`` and is handed on as it is, so the sampler's output is its own."""
+
+    @functools.wraps(sample)
+    def sample_recorded(
+        model, x, sigmas, extra_args=None, callback=None, disable=None,
+        s_noise=1.0, noise_sampler=None, noise_scaler=None, **kwargs,
+    ):
+        import comfy.model_sampling
+        from comfy.k_diffusion.sampling import default_noise_sampler, sigma_to_half_log_snr
+
+        sampling = model.inner_model.model_patcher.get_model_object("model_sampling")
+        draw = noise_sampler
+        if draw is None:
+            draw = default_noise_sampler(x, seed=(extra_args or {}).get("seed"))
+        strength = s_noise * getattr(sampling, "noise_scale", 1.0)
+        scaler = noise_scaler
+        if scaler is None:  # sample_er_sde's default
+            def scaler(lam):
+                return lam * ((lam ** 0.3).exp() + 10.0)
+
+        def watched(sigma, sigma_next):
+            white = draw(sigma, sigma_next)
+            pair = torch.stack([sigma, sigma_next])
+            lam_s, lam_t = sigma_to_half_log_snr(pair, sampling).neg().exp()
+            alpha_s, alpha_t = sigma / lam_s, sigma_next / lam_t
+            r = scaler(lam_t) / scaler(lam_s)
+            noise = alpha_t * white * strength * (lam_t ** 2 - lam_s ** 2 * r ** 2).sqrt().nan_to_num(nan=0.0)
+            before = _INJECTED_NOISE.get()
+            if before is not None:
+                noise = noise + alpha_t / alpha_s * r * before
+            _INJECTED_NOISE.set(noise)
+            return white
+
+        flow = isinstance(sampling, comfy.model_sampling.CONST)
+        token = _INJECTED_NOISE.set(None)
+        try:
+            return sample(
+                model, x, sigmas, extra_args=extra_args, callback=callback,
+                disable=disable, s_noise=s_noise,
+                noise_sampler=watched if flow else noise_sampler,
+                noise_scaler=noise_scaler, **kwargs,
+            )
+        finally:
+            _INJECTED_NOISE.reset(token)
+
+    return sample_recorded
+
+
+def record_er_sde_noise(model_options: dict) -> None:
+    """Have sampling runs on this model report ComfyUI's ``er_sde`` noise to Spectrum.
+
+    The sampler of the run is swapped for a copy that records; ComfyUI's own function
+    and every run without Spectrum stay as they are."""
+    try:
+        import comfy.k_diffusion.sampling as kds
+        from comfy.patcher_extension import WrappersMP, add_wrapper_with_key
+    except Exception:  # noqa: BLE001 — older ComfyUI without sampler wrappers
+        return
+
+    def record_wrapper(executor, noise, latent_image, sampler, sigmas, *args, **kwargs):
+        stock = getattr(kds, "sample_er_sde", None)
+        if stock is not None and getattr(sampler, "sampler_function", None) is stock:
+            sampler = copy.copy(sampler)
+            sampler.sampler_function = _recorded_er_sde(stock)
+        return executor(noise, latent_image, sampler, sigmas, *args, **kwargs)
+
+    add_wrapper_with_key(
+        WrappersMP.OUTER_SAMPLE, "spectrum_record_er_sde", record_wrapper,
+        model_options, is_model_options=True,
+    )
 
 
 @torch.no_grad()

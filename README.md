@@ -41,7 +41,7 @@ With 28 steps and defaults: ~**8 actual forwards** out of 28 total steps.
 Two corrections are always on in `KSampler (Spectrum)` and `DiT Spectrum Patch`. Neither adds a forward.
 
 - **Low-band hold.** The low-frequency half of each side of the denoised image comes from the last actual forward, and the forecast supplies the rest. Between neighbouring steps the low band moves by less than the forecast's error in it.
-- **Injected noise removed** (with the `er_sde_cns` sampler). ER-SDE adds noise at every step, and a forecast made from earlier features leaves that noise in the denoised image. The sampler reports how much injected noise the latent holds, and the cached step subtracts what the forecast missed. Samplers that inject no noise are unaffected. ComfyUI's stock `er_sde` does not report its noise, so it runs without this step.
+- **Injected noise removed** (with the `er_sde` and `er_sde_cns` samplers). ER-SDE adds noise at every step, and a forecast made from earlier features leaves that noise in the denoised image. Spectrum records how much injected noise the latent holds, and the cached step subtracts what the forecast missed. This covers ComfyUI's own `er_sde`, including the `SamplerER_SDE` node's settings. Other samplers are unaffected.
 
 ### SEA scheduling (content-aware skip decision)
 

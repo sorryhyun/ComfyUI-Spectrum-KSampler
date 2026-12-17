@@ -24,7 +24,7 @@ except Exception:  # older ComfyUI without the execution-context contextvar
 
 from ._vendor.networks.spectrum_forecast import SpectrumPredictor
 from ._vendor.networks.spd_core import replace_low_band
-from .cns import injected_noise
+from .cns import injected_noise, record_er_sde_noise
 from .spectrum_sea import l1rel, sea_filter
 from .dcw import install_dcw
 from .dcw_calibrator import setup_dcw_calibrator
@@ -510,7 +510,7 @@ class SpectrumState:
         sigma: float,
     ) -> torch.Tensor:
         """A cached step's x0 without the injected noise its forecast left there
-        (``er_sde_cns``; unchanged under a sampler that reports none)."""
+        (``er_sde`` and ``er_sde_cns``; unchanged under a sampler that reports none)."""
         noise = _injected_share(input_x, len(keys))
         if noise is None:
             return denoised
@@ -1410,6 +1410,7 @@ def apply_dit_spectrum_patch(
 
     m.set_model_unet_function_wrapper(spectrum_model_patch_wrapper)
     release_history_after_sampling(model_options, state)
+    record_er_sde_noise(model_options)
     return m
 
 
@@ -1862,6 +1863,7 @@ def spectrum_sample(
         return result
 
     m.set_model_unet_function_wrapper(spectrum_wrapper)
+    record_er_sde_noise(m.model_options)
 
     latent_img = latent_image["samples"].clone()
     latent_img = comfy.sample.fix_empty_latent_channels(

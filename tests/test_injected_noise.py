@@ -89,6 +89,44 @@ class InjectedNoiseTest(unittest.TestCase):
             # the blend's weights sum to about 0.97, which noise_error normalises
             self.assertLess(float(gap), 0.06 * float(held) + 0.06 * s)
 
+    def test_stock_er_sde_is_recorded_and_unchanged(self):
+        import comfy.k_diffusion.sampling as kds
+        import comfy.samplers
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+
+        options = {}
+        cns.record_er_sde_noise(options)
+        wrappers = get_all_wrappers(WrappersMP.OUTER_SAMPLE, options, is_model_options=True)
+        t = torch.linspace(1, 0, STEPS + 1)
+        sigmas = 3 * t / (1 + 2 * t)
+        start = torch.randn(1, 16, 1, 16, 16, generator=torch.Generator().manual_seed(1))
+
+        def run(record, **extra):
+            model = Model()
+
+            def outer(noise, latent_image, sampler, sigmas):
+                return sampler.sampler_function(
+                    model, noise, sigmas, extra_args={"seed": 3}, disable=True,
+                    **sampler.extra_options,
+                )
+
+            sampler = comfy.samplers.ksampler("er_sde", extra)
+            executor = WrapperExecutor.new_executor(outer, wrappers if record else [])
+            out = executor.execute(start, None, sampler, sigmas)
+            self.assertIs(sampler.sampler_function, kds.sample_er_sde)
+            return model, out
+
+        eta = {"noise_scaler": lambda lam: lam * ((lam ** 0.3).exp() + 10.0) ** 0.6, "s_noise": 0.8, "max_stage": 2}
+        for extra in ({}, eta):
+            (plain, a), (noisy, b) = run(False, **extra), run(True, **extra)
+            clean, _ = run(True, **{**extra, "s_noise": 0.0})
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+            self.assertTrue(all(e is None for _, e in plain.seen + clean.seen))
+            self.assertIsNone(noisy.seen[0][1])
+            for (x, e), (y, _) in list(zip(noisy.seen, clean.seen))[1:]:
+                torch.testing.assert_close(x - y, e, rtol=0, atol=2e-5)
+            self.assertIsNone(cns.injected_noise())
+
     def test_cropped_conditioning_is_left_alone(self):
         token = cns._INJECTED_NOISE.set(torch.ones(1, 16, 1, 16, 16))
         self.addCleanup(cns._INJECTED_NOISE.reset, token)
