@@ -16,6 +16,7 @@ except ImportError:  # ComfyUI before the memory compiler
     pause_malloc_graph = contextlib.nullcontext
 
 from .feature_forecast import TokenSpectrumState, _update_forecasters
+from .cns import record_er_sde_noise
 from .spectrum import (
     _advance_spectrum_state, _can_use_cached_prediction,
     _mark_spectrum_patch_consumed, _maybe_rearm_for_new_execution,
@@ -91,7 +92,9 @@ def apply_spectrum_model_patch(
     )
     native_scope = ContextVar(adapter.key, default=None)
     _install_capture_scope(patched, adapter)
+    configured.low_band = getattr(adapter, "low_band", configured.low_band)
     _install_sampling_scope(patched, dit, configured, native_scope, adapter.key)
+    record_er_sde_noise(patched.model_options)
     old_wrapper = patched.model_options.get("model_function_wrapper")
     # Do not capture the patcher: it would form a reference cycle.
     model_options = patched.model_options
@@ -115,7 +118,8 @@ def apply_spectrum_model_patch(
         if state.native_live_id != id(live_dit):
             state.reset()
             state.native_live_id = id(live_dit)
-        new_step = _advance_spectrum_state(state, timestep.flatten()[0].item())
+        sigma = timestep.flatten()[0].item()
+        new_step = _advance_spectrum_state(state, sigma)
         if not _capture_safe(adapter, live_dit, input_x, c, apply_model):
             state.clear_forecasters()
             state.mode = "actual"
@@ -142,7 +146,9 @@ def apply_spectrum_model_patch(
             out = adapter.head(live_dit, live_sampling.timestep(timestep).float(), feat, input_x)
             state.native_forecast += 1
             _mark_spectrum_patch_consumed(state)
-            return live_sampling.calculate_denoised(timestep, out.float(), input_x)
+            result = live_sampling.calculate_denoised(timestep, out.float(), input_x)
+            result = state.remove_injected_noise(result, keys, input_x, sigma)
+            return state.apply_low_hold(result, keys)
 
         state.mode = "actual"
         state.features = []
@@ -159,7 +165,8 @@ def apply_spectrum_model_patch(
             state.features = None
             _NATIVE_CAPTURE.reset(token)
         if state.active and valid_chunks and len(features) == 1 and features[0].shape[0] == input_x.shape[0]:
-            _update_forecasters(state, features[0], input_x, keys)
+            _update_forecasters(state, features[0], input_x, keys, sigma)
+            state.hold_x0(result, keys)
         else:
             state.clear_forecasters()
             if state.verbose:
@@ -212,6 +219,7 @@ def _install_sampling_scope(model, dit, configured, scope, key):
                 tail_actual_steps=configured.tail_actual_steps, history_size=configured.history_size,
                 verbose=configured.verbose, one_sampler_only=False, compat_policy=configured.compat_policy,
             )
+            state.low_band = configured.low_band
             state.native_live_id = id(dit)
             state.native_actual = 0
             state.native_forecast = 0

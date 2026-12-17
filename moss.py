@@ -41,7 +41,8 @@ from .spectrum import (
     release_history_after_sampling,
 )
 
-from .feature_forecast import TokenSpectrumState, _update_forecasters
+from .cns import record_er_sde_noise
+from .feature_forecast import TokenSpectrumState, _update_forecasters, moss_low_band
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ class MossSpectrumState(TokenSpectrumState):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.moss_feats = None
+        self.low_band = moss_low_band
 
 
 def _capture_pre_hook(module, args):
@@ -274,7 +276,8 @@ def apply_moss_spectrum_patch(
         if state.patch_consumed:
             norm._spectrum_state = None
             return actual_forward(apply_model, args, input_x, timestep, c)
-        new_step = _advance_spectrum_state(state, timestep.flatten()[0].item())
+        sigma = timestep.flatten()[0].item()
+        new_step = _advance_spectrum_state(state, sigma)
         if state.patch_consumed:
             norm._spectrum_state = None
             return actual_forward(apply_model, args, input_x, timestep, c)
@@ -300,8 +303,11 @@ def apply_moss_spectrum_patch(
             feat = torch.cat([state.forecasters[k].predict(float(state.step_idx)) for k in keys])
             t_internal = live_model_sampling.timestep(timestep).float()
             out = _moss_head(live_dit, t_internal, feat, input_x.shape[-2], input_x.shape[-1])
+            result = live_model_sampling.calculate_denoised(timestep, out.float(), input_x)
+            result = state.remove_injected_noise(result, keys, input_x, sigma)
+            result = state.apply_low_hold(result, keys)
             _mark_spectrum_patch_consumed(state)
-            return live_model_sampling.calculate_denoised(timestep, out.float(), input_x)
+            return result
 
         state.mode = "actual"
         state.moss_feats = []
@@ -311,7 +317,8 @@ def apply_moss_spectrum_patch(
         finally:
             state.moss_feats = None
         if state.active and valid_chunks and len(feats) == input_x.shape[0]:
-            _update_forecasters(state, torch.cat(feats), input_x, keys)
+            _update_forecasters(state, torch.cat(feats), input_x, keys, sigma)
+            state.hold_x0(result, keys)
         elif state.verbose:
             logger.warning(
                 "Spectrum for MOSS: captured %d features for batch %d "
@@ -325,6 +332,7 @@ def apply_moss_spectrum_patch(
 
     m.set_model_unet_function_wrapper(moss_spectrum_wrapper)
     release_history_after_sampling(model_options, state)
+    record_er_sde_noise(model_options)
     return m
 
 

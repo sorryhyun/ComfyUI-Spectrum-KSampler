@@ -29,6 +29,8 @@ package.__path__ = [str(ROOT)]
 sys.modules[PACKAGE] = package
 moss = importlib.import_module(f"{PACKAGE}.moss")
 feature_forecast = importlib.import_module(f"{PACKAGE}.feature_forecast")
+spectrum = importlib.import_module(f"{PACKAGE}.spectrum")
+cns = importlib.import_module(f"{PACKAGE}.cns")
 
 
 class CustomLoaderToy(nn.Module):
@@ -175,6 +177,9 @@ class MossForecastReuseTest(unittest.TestCase):
                 for i in range(2)
             ])
             expected = model.model.model_sampling.calculate_denoised(sigma, expected_noise, x)
+            held = torch.cat([state.held_x0[key] for key in (0, 1)])
+            torch.testing.assert_close(held, ToyBase().apply_model(*inputs(0.8)), rtol=0, atol=0)
+            expected = feature_forecast.moss_low_band(expected, held, 0.5)
             actual = run_step(model, 0.7)
             torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
             self.assertEqual((dit.forward_calls, dit.sample_calls), (3, 6))

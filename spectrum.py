@@ -442,6 +442,7 @@ class SpectrumState:
         # of the coefficients along each side) is taken from that branch's last
         # actual forward; the forecast supplies the rest. 0 = forecast only.
         self.low_hold = low_hold
+        self.low_band = replace_low_band  # (x, held, frac), on the model's latent layout
         self.held_x0: Dict[Hashable, torch.Tensor] = {}
         self.captured_feat: Optional[torch.Tensor] = None
         self.patch_consumed = False
@@ -497,9 +498,9 @@ class SpectrumState:
         for j, key in enumerate(keys):
             held = self.held_x0.get(key)
             if held is not None and held.shape == chunks[j].shape:
-                chunks[j] = replace_low_band(
-                    chunks[j].float(), held, self.low_hold
-                ).to(denoised.dtype)
+                chunks[j] = self.low_band(chunks[j].float(), held, self.low_hold).to(
+                    denoised.dtype
+                )
         return torch.cat(chunks, dim=0)
 
     def remove_injected_noise(

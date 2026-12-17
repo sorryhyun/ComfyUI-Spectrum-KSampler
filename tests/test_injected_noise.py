@@ -127,6 +127,69 @@ class InjectedNoiseTest(unittest.TestCase):
                 torch.testing.assert_close(x - y, e, rtol=0, atol=2e-5)
             self.assertIsNone(cns.injected_noise())
 
+    def test_moss_paths_remove_the_noise_and_hold_the_packed_low_band(self):
+        import test_moss_forecast_reuse as custom
+
+        feature_forecast = native.importlib.import_module(f"{native.PACKAGE}.feature_forecast")
+        noise = torch.randn(1, 4, 2, 3, generator=torch.Generator().manual_seed(2))
+        low_band = feature_forecast.moss_low_band
+        x, low = torch.randn(1, 4, 2, 3), torch.randn(1, 4, 2, 3)
+        torch.testing.assert_close(low_band(x, low, 1.0), low)
+        grid = cns._unpatchify(low_band(x, low, 0.5))
+        torch.testing.assert_close(
+            spectrum.replace_low_band(grid, cns._unpatchify(low), 0.5), grid
+        )
+
+        calls = []
+        def seen_remove(state, denoised, keys, input_x, sigma):
+            out = remove(state, denoised, keys, input_x, sigma)
+            calls.append(("remove", float((out - denoised).abs().max())))
+            return out
+
+        def seen_hold(state, denoised, keys):
+            self.assertEqual(state.low_band.__name__, "moss_low_band")
+            out = hold(state, denoised, keys)
+            calls.append(("hold", float((out - denoised).abs().max())))
+            return out
+
+        def custom_run():
+            model = custom.moss.apply_moss_spectrum_patch(
+                custom.ToyPatcher(), steps=8, warmup_steps=3, tail_actual_steps=2,
+                cheby_degree=1, history_size=8, window_size=10, flex_window=0, compile=False,
+            )
+            with torch.inference_mode():
+                for sigma in (1.0, 0.9, 0.8, 0.7):
+                    custom.run_step(model, sigma)
+            return model
+
+        def native_run():
+            model = native.accelerated()
+            native.run_sample(
+                model, body=lambda: [native.run_step(model, s) for s in (1.0, 0.9, 0.8, 0.7)]
+            )
+            return model
+
+        from comfy.patcher_extension import WrappersMP
+
+        for run, shape in ((custom_run, noise), (native_run, noise.repeat(1, 2, 1, 1))):
+            module = custom.spectrum if run is custom_run else spectrum
+            module_cns = custom.cns if run is custom_run else cns
+            # each package copy's own functions: they read that copy's noise
+            remove = module.SpectrumState.remove_injected_noise
+            hold = module.SpectrumState.apply_low_hold
+            token = module_cns._INJECTED_NOISE.set(shape)
+            calls.clear()
+            try:
+                with native.patch.object(module.SpectrumState, "remove_injected_noise", seen_remove), \
+                     native.patch.object(module.SpectrumState, "apply_low_hold", seen_hold):
+                    model = run()
+            finally:
+                module_cns._INJECTED_NOISE.reset(token)
+            self.assertEqual([name for name, _ in calls], ["remove", "hold"])
+            self.assertTrue(all(change > 1e-4 for _, change in calls), calls)
+            wrappers = model.model_options["transformer_options"]["wrappers"]
+            self.assertIn("spectrum_record_er_sde", wrappers[WrappersMP.OUTER_SAMPLE])
+
     def test_cropped_conditioning_is_left_alone(self):
         token = cns._INJECTED_NOISE.set(torch.ones(1, 16, 1, 16, 16))
         self.addCleanup(cns._INJECTED_NOISE.reset, token)

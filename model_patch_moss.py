@@ -3,6 +3,7 @@ import sys
 
 import torch
 
+from .feature_forecast import moss_low_band as low_band  # noqa: F401 - adapter field
 from .model_patch import apply_spectrum_model_patch, record_feature
 
 name = "MOSS"
