@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+from contextvars import ContextVar
 from typing import Dict, Hashable, List, Optional, Sequence
 
 import torch
@@ -302,39 +303,35 @@ def _injected_share(input_x: torch.Tensor, chunks: int) -> Optional[torch.Tensor
     return noise
 
 
-def _update_forecasters_from_feature(
+def _update_forecasters_from_features(
     state: SpectrumState,
-    feat: Optional[torch.Tensor],
+    features: Sequence[torch.Tensor],
     input_x: torch.Tensor,
     keys: Sequence[Hashable],
     valid_chunks: bool,
     label: str,
     sigma: float,
 ) -> None:
-    if not state.active or feat is None or not valid_chunks:
+    if not state.active or not valid_chunks:
         return
     batch_chunks = len(keys)
-    if batch_chunks == 0 or feat.shape[0] % batch_chunks != 0:
+    # A diffusion wrapper can run one DiT forward per conditioning and join
+    # the results in order (e.g. SnapRef). Reuse the chunks without a cat.
+    # A partial batch can itself divide evenly by len(keys) at batch > 1.
+    batch = input_x.shape[0]
+    if len(features) == 1 and features[0].shape[0] == batch:
+        feat_chunks = features[0].chunk(batch_chunks, dim=0)
+    elif len(features) == batch_chunks and all(
+        f.shape == (batch // batch_chunks, *features[0].shape[1:]) for f in features
+    ):
+        feat_chunks = features
+    else:
+        state.clear_forecasters()
         if state.verbose:
             logger.warning(
-                "%s: feature batch %d cannot be split into %d conditioning chunks; "
-                "skipping forecast update",
-                label,
-                feat.shape[0],
-                batch_chunks,
-            )
-        return
-
-    feat_chunks = feat.chunk(batch_chunks, dim=0)
-    if len(feat_chunks) != batch_chunks:
-        if state.verbose:
-            logger.warning(
-                "%s: feature batch %d produced %d chunks for %d conditioning keys; "
-                "skipping forecast update",
-                label,
-                feat.shape[0],
-                len(feat_chunks),
-                batch_chunks,
+                "%s: captured batches %s do not match %d rows in %d conditioning "
+                "chunks; clearing forecast history",
+                label, [f.shape[0] for f in features], batch, batch_chunks,
             )
         return
 
@@ -349,7 +346,7 @@ def _update_forecasters_from_feature(
                     state.m_param,
                     state.lam,
                     state.w,
-                    feat.device,
+                    feat_chunks[idx].device,
                     feat_chunks[idx].shape,
                     state.num_steps,
                     K=state.history_size,
@@ -444,7 +441,6 @@ class SpectrumState:
         self.low_hold = low_hold
         self.low_band = replace_low_band  # (x, held, frac), on the model's latent layout
         self.held_x0: Dict[Hashable, torch.Tensor] = {}
-        self.captured_feat: Optional[torch.Tensor] = None
         self.patch_consumed = False
         self.input_shape: Optional[tuple] = None
         self.unsafe_wrapper_warned = False
@@ -470,7 +466,6 @@ class SpectrumState:
         self.curr_ws = self.window_size
         self.consec_cached = 0
         self.clear_forecasters()
-        self.captured_feat = None
         self.unsafe_wrapper_warned = False
         self.sea_accum = 0.0
         self.sea_prev = None
@@ -584,13 +579,35 @@ class SpectrumState:
         return all(key in self.forecasters for key in keys)
 
 
+_DIT_CAPTURE = ContextVar("spectrum_dit_capture", default=None)
+
+
 def _capture_pre_hook(module, args):
-    """Module-singleton pre-hook on final_layer — stores the pre-final feature
-    on whichever SpectrumState is currently bound to the module.
-    """
-    state = getattr(module, "_spectrum_state", None)
-    if state is not None:
-        state.captured_feat = args[0].detach().clone()
+    """The cached head also calls final_layer. Only capture real forwards."""
+    capture = _DIT_CAPTURE.get()
+    if capture is not None and capture[0] is module:
+        capture[1].append(args[0].detach().clone())
+
+
+def _call_model(old_wrapper, apply_model, args):
+    if old_wrapper is not None:
+        return old_wrapper(apply_model, args)
+    return apply_model(args["input"], args["timestep"], **args["c"])
+
+
+def _capture_forward(dit, old_wrapper, apply_model, args):
+    features = []
+    token = _DIT_CAPTURE.set((dit.final_layer, features))
+    try:
+        return _call_model(old_wrapper, apply_model, args), features
+    finally:
+        _DIT_CAPTURE.reset(token)
+
+
+def _is_reference_free_call(c):
+    # SnapRef's post-CFG baseline may reuse the positive UUID at CFG 1.
+    # It must neither consume nor train the reference-conditioned forecast.
+    return c.get("transformer_options", {}).get("snapref_off", False)
 
 
 def release_history_after_sampling(model_options: dict, state: "SpectrumState") -> None:
@@ -615,7 +632,6 @@ def release_history_after_sampling(model_options: dict, state: "SpectrumState") 
         finally:
             if finished:
                 state.clear_forecasters()
-                state.captured_feat = None
 
     add_wrapper_with_key(
         WrappersMP.OUTER_SAMPLE,
@@ -1296,19 +1312,12 @@ def apply_dit_spectrum_patch(
     # entry → ComfyUI logs "memory leak with model …" on every later prompt.
     model_options = m.model_options
 
-    def actual_forward(apply_model, args, input_x, timestep, c):
-        if old_wrapper is not None:
-            return old_wrapper(apply_model, args)
-        return apply_model(input_x, timestep, **c)
-
-    def passthrough_forward(apply_model, args, input_x, timestep, c, live_dit):
-        live_dit.final_layer._spectrum_state = None
-        return actual_forward(apply_model, args, input_x, timestep, c)
-
     def spectrum_model_patch_wrapper(apply_model, args):
         input_x = args["input"]
         timestep = args["timestep"]
         c = args["c"]
+        if _is_reference_free_call(c):
+            return _call_model(old_wrapper, apply_model, args)
 
         # Resolve the DiT/model_sampling that actually run this forward — a
         # downstream compile node may have rebuilt diffusion_model, stranding
@@ -1322,15 +1331,10 @@ def apply_dit_spectrum_patch(
         _maybe_rearm_for_new_execution(state)
 
         if state.patch_consumed:
-            return passthrough_forward(
-                apply_model, args, input_x, timestep, c, live_dit
-            )
+            return _call_model(old_wrapper, apply_model, args)
 
-        # Re-home the capture hook + state onto the live final_layer every call,
-        # so a reused *or rebuilt* diffusion_model never writes into a stale
-        # (or dead) patch state.
+        # Re-home the hook if the diffusion model was rebuilt.
         _ensure_capture_hook(live_dit)
-        live_dit.final_layer._spectrum_state = state
 
         cond_or_uncond, valid_chunks = _normalize_cond_or_uncond(args, input_x.shape[0])
         keys = _spectrum_batch_keys(c, cond_or_uncond)
@@ -1341,9 +1345,7 @@ def apply_dit_spectrum_patch(
         sigma_val = timestep.flatten()[0].item()
         new_step = _advance_spectrum_state(state, sigma_val)
         if state.patch_consumed:
-            return passthrough_forward(
-                apply_model, args, input_x, timestep, c, live_dit
-            )
+            return _call_model(old_wrapper, apply_model, args)
         if new_step:
             state.mode = (
                 "cached"
@@ -1388,13 +1390,9 @@ def apply_dit_spectrum_patch(
             return result
 
         state.mode = "actual"
-        state.captured_feat = None
-
-        result = actual_forward(apply_model, args, input_x, timestep, c)
-
-        feat = state.captured_feat
-        _update_forecasters_from_feature(
-            state, feat, input_x, keys, valid_chunks, "DiT Spectrum Patch", sigma_val
+        result, features = _capture_forward(live_dit, old_wrapper, apply_model, args)
+        _update_forecasters_from_features(
+            state, features, input_x, keys, valid_chunks, "DiT Spectrum Patch", sigma_val
         )
         if valid_chunks:
             state.hold_x0(result, keys)
@@ -1718,12 +1716,8 @@ def spectrum_sample(
     dit = m.model.diffusion_model
     model_sampling = m.model.model_sampling
 
-    # Install capture hook once per DiT instance (no-op on subsequent runs) and
-    # bind this sample's state to the module. The hook reads state from the
-    # module attribute, so its identity/closure is stable across samples —
-    # torch.compile's dynamo cache survives between runs.
+    # Keep the hook identity stable across samples for torch.compile.
     _ensure_capture_hook(dit)
-    dit.final_layer._spectrum_state = state
 
     # --xattn_boost: install the per-block cross-attn gain hooks once and arm
     # them per-forward inside the wrapper. 1.0 = off (exact identity, no hook
@@ -1763,6 +1757,8 @@ def spectrum_sample(
         input_x = args["input"]
         timestep = args["timestep"]
         c = args["c"]
+        if _is_reference_free_call(c):
+            return _call_model(old_wrapper, apply_model, args)
         cond_or_uncond, valid_chunks = _normalize_cond_or_uncond(
             args, input_x.shape[0]
         )
@@ -1820,7 +1816,6 @@ def spectrum_sample(
             return state.apply_low_hold(result, keys)
 
         state.mode = "actual"
-        state.captured_feat = None
 
         # Arm the cross-attn boost for this actual forward: λ on cond rows at
         # σ ≥ band, identity elsewhere (written into the per-block gain buffers,
@@ -1839,17 +1834,13 @@ def spectrum_sample(
                 renorm_frac=float(xattn_boost_renorm_frac),
             )
         try:
-            if old_wrapper is not None:
-                result = old_wrapper(apply_model, args)
-            else:
-                result = apply_model(input_x, timestep, **c)
+            result, features = _capture_forward(dit, old_wrapper, apply_model, args)
         finally:
             if boost_armed:
                 _reset_xattn_gain(dit)
 
-        feat = state.captured_feat
-        _update_forecasters_from_feature(
-            state, feat, input_x, keys, valid_chunks, "Spectrum", sigma_val
+        _update_forecasters_from_features(
+            state, features, input_x, keys, valid_chunks, "Spectrum", sigma_val
         )
         if valid_chunks:
             state.hold_x0(result, keys)
@@ -1950,7 +1941,6 @@ def spectrum_sample(
                 seed=seed,
             )
     finally:
-        dit.final_layer._spectrum_state = None
         if xattn_boost_active:
             _reset_xattn_gain(dit, neutral_shape=True)
         if hasattr(dit, "_mod_pooled_proj"):
