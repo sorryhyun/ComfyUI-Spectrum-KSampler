@@ -33,8 +33,8 @@ class Model:
         batch = torch.cat([x, x])
         if i not in CACHED:
             feat = torch.cat([(x - self.x0[i]) / s] * 2)
-            spectrum._update_forecasters_from_feature(
-                state, feat, batch, keys, True, "test", s
+            spectrum._update_forecasters_from_features(
+                state, [feat], batch, keys, True, "test", s
             )
             return self.x0[i]
         v = torch.cat([state.forecasters[k].predict(float(i)) for k in keys])
