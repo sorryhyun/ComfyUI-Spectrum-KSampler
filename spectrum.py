@@ -1095,6 +1095,65 @@ def _reset_xattn_gain(dit, neutral_shape: bool = False) -> None:
             block._xattn_renorm_frac = 1.0
 
 
+class _SplitBatchGain:
+    """Refit the cross-attn gain when a wrapper splits the CFG batch.
+
+    SnapRef runs cond and uncond as separate DiT forwards inside one
+    ``apply_model``, after ``arm`` sized the gain for the whole batch. As the
+    innermost DIFFUSION_MODEL wrapper this sees each part with its own
+    ``cond_or_uncond`` and rewrites the buffers, outside the compiled blocks.
+    An unsplit forward is left alone.
+    """
+
+    def __init__(self, dit, boost, band, renorm_mode, renorm_frac):
+        self.dit = dit
+        self.boost = boost
+        self.band = band
+        self.renorm = dict(renorm_mode=renorm_mode, renorm_frac=renorm_frac)
+        self.rows = None  # batch size the gain was armed for; None = not armed
+        self.cond_uuids = set()
+
+    def arm(self, cond_or_uncond, rows, sigma, uuids=None) -> None:
+        self.rows, self.sigma = rows, sigma
+        self.chunk = rows // max(1, len(cond_or_uncond))
+        self.tags = tuple(cond_or_uncond)
+        self.fitted = (rows, self.tags)
+        if uuids is not None:
+            self.cond_uuids.update(
+                str(u) for u, tag in zip(uuids, cond_or_uncond) if int(tag) == 0
+            )
+        self._write(rows, cond_or_uncond)
+
+    def arm_reference_free(self, args) -> None:
+        """SnapRef's extra call tags its one conditioning 0 even when it is the
+        negative, so the branch comes from the UUID the main call saw."""
+        uuids = args["c"].get("transformer_options", {}).get("uuids") or []
+        tags = [0 if str(u) in self.cond_uuids else 1 for u in uuids] or [1]
+        self.arm(tags, args["input"].shape[0], args["timestep"].flatten()[0].item())
+
+    def disarm(self) -> None:
+        self.rows = None
+        _reset_xattn_gain(self.dit)
+
+    def _write(self, rows, tags) -> None:
+        _set_xattn_gain(
+            self.dit, tags, rows, self.boost, self.band, self.sigma, **self.renorm
+        )
+
+    def __call__(self, executor, x, *args, **kwargs):
+        if self.rows is not None:
+            rows, tags = x.shape[0], self.tags
+            if rows != self.rows:
+                options = kwargs.get("transformer_options") or {}
+                tags = tuple(options.get("cond_or_uncond") or ())
+                if len(tags) * self.chunk != rows:
+                    tags = (1,)  # unknown rows: no boost
+            if (rows, tags) != self.fitted:
+                self._write(rows, tags)
+                self.fitted = (rows, tags)
+        return executor(x, *args, **kwargs)
+
+
 def _resolve_live_components(apply_model, fallback_dit, fallback_model_sampling, state):
     """Resolve the DiT + model_sampling that actually run *this* forward.
 
@@ -1748,6 +1807,22 @@ def spectrum_sample(
                 float(xattn_boost_renorm_frac),
             )
 
+    split_gain = None
+    if xattn_boost_active:
+        from comfy.patcher_extension import WrappersMP
+
+        split_gain = _SplitBatchGain(
+            dit,
+            float(xattn_boost),
+            float(xattn_boost_band),
+            xattn_renorm_mode,
+            float(xattn_boost_renorm_frac),
+        )
+        # Added last, so it runs inside any wrapper already on the model.
+        m.add_wrapper_with_key(
+            WrappersMP.DIFFUSION_MODEL, "spectrum_xattn_gain", split_gain
+        )
+
     old_wrapper = m.model_options.get("model_function_wrapper")
     # Local capture keeps the transient clone `m` OUT of the wrapper closure
     # (same strand hazard as documented at the patch-node wrapper above).
@@ -1758,7 +1833,13 @@ def spectrum_sample(
         timestep = args["timestep"]
         c = args["c"]
         if _is_reference_free_call(c):
-            return _call_model(old_wrapper, apply_model, args)
+            if split_gain is None:
+                return _call_model(old_wrapper, apply_model, args)
+            split_gain.arm_reference_free(args)
+            try:
+                return _call_model(old_wrapper, apply_model, args)
+            finally:
+                split_gain.disarm()
         cond_or_uncond, valid_chunks = _normalize_cond_or_uncond(
             args, input_x.shape[0]
         )
@@ -1821,23 +1902,18 @@ def spectrum_sample(
         # σ ≥ band, identity elsewhere (written into the per-block gain buffers,
         # read inside the compiled block graph). Reset in finally so no gain
         # leaks into the next forward (cached steps never run the blocks).
-        boost_armed = False
-        if xattn_boost_active:
-            boost_armed = _set_xattn_gain(
-                dit,
+        if split_gain is not None:
+            split_gain.arm(
                 cond_or_uncond,
                 input_x.shape[0],
-                float(xattn_boost),
-                float(xattn_boost_band),
                 sigma_val,
-                renorm_mode=xattn_renorm_mode,
-                renorm_frac=float(xattn_boost_renorm_frac),
+                c.get("transformer_options", {}).get("uuids"),
             )
         try:
             result, features = _capture_forward(dit, old_wrapper, apply_model, args)
         finally:
-            if boost_armed:
-                _reset_xattn_gain(dit)
+            if split_gain is not None:
+                split_gain.disarm()
 
         _update_forecasters_from_features(
             state, features, input_x, keys, valid_chunks, "Spectrum", sigma_val
